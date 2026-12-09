@@ -11,6 +11,8 @@
 //   PUSH_CRON_SECRET          any long random string; pg_cron sends it
 //   APP_WEB_URL               optional, e.g. https://squad-hq.web.app — where
 //                             tapping a web notification opens
+//   WAQI_TOKEN                optional, the waqi.info token (same as the
+//                             app's): without it, weather alerts are rain only
 // SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided automatically.
 //
 // Deploy with JWT verification OFF: pg_cron calls it with the project's
@@ -90,6 +92,119 @@ async function fcmAccessToken(account: ServiceAccount): Promise<string> {
   return json.access_token as string;
 }
 
+type WeatherCheck = {
+  match_id: string;
+  latitude: number;
+  longitude: number;
+  kickoff_at: string;
+};
+
+// Like the app (open_meteo_data_source.dart): the UTC hour nearest kickoff.
+function kickoffHour(kickoffAt: string): string {
+  const time = new Date(kickoffAt);
+  if (time.getUTCMinutes() >= 30) time.setUTCHours(time.getUTCHours() + 1);
+  return `${time.toISOString().substring(0, 13)}:00`;
+}
+
+async function fetchJson(url: string): Promise<unknown> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  if (!response.ok) throw new Error(`${new URL(url).host} ${response.status}`);
+  return await response.json();
+}
+
+// Chance of rain at the kick-off hour (Open-Meteo, no key).
+async function rainChance(check: WeatherCheck): Promise<number | null> {
+  const hour = kickoffHour(check.kickoff_at);
+  const params = new URLSearchParams({
+    latitude: check.latitude.toFixed(4),
+    longitude: check.longitude.toFixed(4),
+    hourly: "precipitation_probability",
+    timeformat: "unixtime",
+    start_hour: hour,
+    end_hour: hour,
+  });
+  const body = (await fetchJson(`https://api.open-meteo.com/v1/forecast?${params}`)) as {
+    hourly?: { precipitation_probability?: (number | null)[] };
+  };
+  const value = body.hourly?.precipitation_probability?.[0];
+  return typeof value === "number" ? Math.round(value) : null;
+}
+
+// Earth distance in km (as LiveAirQuality.distanceBetween in the app).
+function distanceKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const rad = Math.PI / 180;
+  const a =
+    Math.sin(((lat2 - lat1) * rad) / 2) ** 2 +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(((lng2 - lng1) * rad) / 2) ** 2;
+  return 2 * 6371 * Math.asin(Math.sqrt(a));
+}
+
+// The live reading at the nearest WAQI station, with the app's limits: within
+// 25 km, measured in the last 6 hours. Null when there's none.
+async function airQuality(
+  check: WeatherCheck,
+  token: string,
+): Promise<{ aqi: number; pollutant: string | null } | null> {
+  const point = `${check.latitude.toFixed(4)};${check.longitude.toFixed(4)}`;
+  const body = (await fetchJson(
+    `https://api.waqi.info/feed/geo:${point}/?token=${encodeURIComponent(token)}`,
+  )) as {
+    status?: string;
+    data?: {
+      aqi?: unknown;
+      dominentpol?: string; // sic: WAQI's spelling
+      time?: { iso?: string };
+      city?: { geo?: number[] };
+    };
+  };
+  const data = body.status === "ok" ? body.data : undefined;
+  const geo = data?.city?.geo;
+  const measuredAt = data?.time?.iso ? Date.parse(data.time.iso) : NaN;
+  // An offline station reports "-".
+  if (typeof data?.aqi !== "number" || !geo || geo.length < 2 || isNaN(measuredAt)) return null;
+  if (distanceKm(check.latitude, check.longitude, geo[0], geo[1]) > 25) return null;
+  if (Date.now() - measuredAt > 6 * 60 * 60 * 1000) return null;
+  return { aqi: Math.round(data.aqi), pollutant: data.dominentpol ?? null };
+}
+
+// Saves the kick-off weather for each match whose alert time has come
+// (supabase/migrations/064_weather_alerts.sql). A match whose forecast
+// couldn't be fetched isn't saved, so the next run tries again.
+// deno-lint-ignore no-explicit-any
+async function checkWeather(supabase: any): Promise<void> {
+  const { data, error } = await supabase.rpc("weather_checks_due");
+  if (error) throw new Error(error.message);
+  const checks = (data ?? []) as WeatherCheck[];
+  const waqiToken = Deno.env.get("WAQI_TOKEN");
+  for (const check of checks) {
+    let rain: number | null;
+    try {
+      rain = await rainChance(check);
+    } catch (error) {
+      console.error(`Forecast for match ${check.match_id}: ${error}`);
+      continue;
+    }
+    let air: Awaited<ReturnType<typeof airQuality>> = null;
+    if (waqiToken) {
+      try {
+        air = await airQuality(check, waqiToken);
+      } catch (error) {
+        console.error(`Air quality for match ${check.match_id}: ${error}`);
+      }
+    }
+    const { error: saveError } = await supabase.from("match_conditions").upsert(
+      {
+        match_id: check.match_id,
+        rain_chance: rain,
+        aqi: air?.aqi ?? null,
+        aqi_pollutant: air?.pollutant ?? null,
+      },
+      { onConflict: "match_id", ignoreDuplicates: true },
+    );
+    if (saveError) console.error(`Saving weather for match ${check.match_id}: ${saveError.message}`);
+  }
+}
+
 Deno.serve(async (request) => {
   // Refuse outright if the secret isn't set — otherwise a missing header
   // would "match" a missing secret.
@@ -120,6 +235,14 @@ Deno.serve(async (request) => {
     Deno.env.get("SUPABASE_URL")!,
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
   );
+
+  // Weather alerts (064): save the readings first so they're claimed below.
+  // A weather API being down must not hold up the other pushes.
+  try {
+    await checkWeather(supabase);
+  } catch (error) {
+    console.error(`Weather check failed: ${error}`);
+  }
 
   const { data: due, error } = await supabase.rpc("claim_push_notifications");
   if (error) return Response.json({ error: error.message }, { status: 500 });

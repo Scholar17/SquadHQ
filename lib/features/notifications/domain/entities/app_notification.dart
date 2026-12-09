@@ -9,7 +9,8 @@ import 'package:equatable/equatable.dart';
 /// due_member_removed_push_notifications() (051_leave_and_remove_members.sql), or
 /// due_match_question_push_notifications() (053_match_questions.sql), or
 /// due_share_push_notifications() (055_share_pushes.sql), or
-/// due_group_invite_push_notifications() (056_group_invites.sql).
+/// due_group_invite_push_notifications() (056_group_invites.sql), or
+/// due_weather_push_notifications() (supabase/migrations/064_weather_alerts.sql).
 enum NotificationKind {
   newMatch('new_match'),
   rsvpNudge('rsvp_nudge'),
@@ -77,6 +78,9 @@ enum NotificationKind {
   buddyReceived('buddy_received'),
   buddyConfirmed('buddy_confirmed'),
   buddyRejected('buddy_rejected'),
+
+  /// "Rain likely for vs Red Lions" or "Poor air …" on match day (064).
+  matchConditions('match_conditions'),
   other('');
 
   const NotificationKind(this.dbName);
