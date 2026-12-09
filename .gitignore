@@ -69,3 +69,6 @@ supabase/sql/
 .wrangler
 .dev.vars*
 !.dev.vars.example
+
+# Supabase CLI local state
+supabase/.temp/
